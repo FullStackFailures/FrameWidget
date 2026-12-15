@@ -63,7 +63,7 @@ class MainActivity : Activity() {
             setPadding(dp(28), dp(24), dp(28), dp(24))
         }
         val scroll = ScrollView(this).apply {
-            fillViewport = true
+            isFillViewport = true
             clipToPadding = false
             addView(content)
         }
