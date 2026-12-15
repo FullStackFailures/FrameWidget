@@ -21,7 +21,7 @@ import kotlin.math.sign
 import kotlin.math.sin
 
 object Frames {
-    val names = listOf("Rounded", "Squircle", "Circle", "Arch", "Polaroid", "Flower", "Heart", "Star")
+    val names = WidgetConfig.frameNames
 
     fun render(src: Bitmap, width: Int, height: Int, frame: String, density: Float): Bitmap {
         val safeWidth = width.coerceAtLeast(1)

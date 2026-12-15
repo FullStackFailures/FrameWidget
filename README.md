@@ -64,7 +64,7 @@ The debug APK is written to:
 app/build/outputs/apk/debug/app-debug.apk
 ~~~
 
-The project uses Android Gradle Plugin 8.11.1, Kotlin Gradle Plugin 2.2.21 and Gradle 8.13. Use these versions to reproduce the CI build.
+The project uses Android Gradle Plugin 8.11.1, Kotlin Gradle Plugin 2.2.21 and Gradle 8.13. Use these versions to reproduce the CI build. The JVM unit tests cover interval bounds, frame-name validity and safe fallback behavior.
 
 ## Continuous integration and APK artifacts
 

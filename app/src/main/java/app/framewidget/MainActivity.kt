@@ -26,7 +26,7 @@ class MainActivity : Activity() {
     companion object {
         const val GOOGLE_AUTH_REQUEST = 77
         private const val PERMISSIONS_REQUEST = 1
-        private const val MAX_INTERVAL_SECONDS = 7L * 24L * 60L * 60L
+        private const val MAX_INTERVAL_SECONDS = WidgetConfig.MAX_INTERVAL_SECONDS
     }
 
     private lateinit var albumsBox: LinearLayout
