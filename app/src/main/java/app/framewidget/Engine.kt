@@ -2,238 +2,246 @@ package app.framewidget
 
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
-import android.content.ComponentName
-import android.content.ContentUris
-import android.content.Context
-import android.content.Intent
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Matrix
+import android.content.*
+import android.graphics.*
 import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
+import android.util.SizeF
 import android.provider.MediaStore
 import android.widget.RemoteViews
 import java.io.File
+import java.security.MessageDigest
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
+/** Image rotation and rendering are isolated by appWidgetId. */
 object Engine {
-    private var pool: List<Uri> = emptyList()
-    private var poolAt = 0L
-    private val bag = ArrayDeque<Uri>()
-    private var current: Uri? = null
+    private data class WheelState(
+        var pool: List<Uri> = emptyList(),
+        var poolAt: Long = 0L,
+        var bag: ArrayDeque<Uri> = ArrayDeque(),
+        var current: Uri? = null,
+        var signature: String = "",
+        var restored: Boolean = false
+    )
 
-    @Synchronized
-    fun reset() {
-        pool = emptyList()
-        poolAt = 0L
-        bag.clear()
-        current = null
-    }
+    private val states = HashMap<Int, WheelState>()
 
-    private fun loadPool(context: Context): List<Uri> {
-        val result = ArrayList<Uri>()
-        val selectedBuckets = Prefs.buckets(context).toList()
-        val imagesUri = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+    /** Drop only in-memory state. The saved cycle remains available after an app/process restart. */
+    @Synchronized fun reset(id: Int) { states.remove(id) }
+    @Synchronized fun resetAll() { states.clear() }
 
-        if (selectedBuckets.isNotEmpty()) {
-            val placeholders = selectedBuckets.joinToString(",") { "?" }
-            val selection = "${MediaStore.Images.Media.BUCKET_ID} IN ($placeholders)"
+    private fun state(id: Int) = states.getOrPut(id) { WheelState() }
+
+    private fun loadPool(ctx: Context, id: Int): List<Uri> {
+        val list = ArrayList<Uri>()
+        val buckets = Prefs.buckets(ctx, id).toList()
+        val external = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        if (buckets.isNotEmpty()) {
+            val selection = "${MediaStore.Images.Media.BUCKET_ID} IN (${buckets.joinToString(",") { "?" }})"
             try {
-                context.contentResolver.query(
-                    imagesUri,
-                    arrayOf(MediaStore.Images.Media._ID),
-                    selection,
-                    selectedBuckets.toTypedArray(),
-                    "${MediaStore.Images.Media.DATE_ADDED} DESC"
-                )?.use { cursor ->
-                    val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-                    while (cursor.moveToNext()) {
-                        result += ContentUris.withAppendedId(imagesUri, cursor.getLong(idColumn))
-                    }
+                ctx.contentResolver.query(external, arrayOf(MediaStore.Images.Media._ID), selection, buckets.toTypedArray(), null)?.use { cursor ->
+                    while (cursor.moveToNext()) list += ContentUris.withAppendedId(external, cursor.getLong(0))
                 }
-            } catch (_: SecurityException) {
-                // Photo access can be revoked or narrowed while the widget is active.
-            } catch (_: Exception) {
-                // An unavailable album should not crash the widget service.
-            }
+            } catch (_: Exception) { }
         }
-
-        File(context.filesDir, "gp").listFiles()
-            ?.filter { it.isFile && it.length() > 0L }
-            ?.forEach { result += Uri.fromFile(it) }
-
-        return result
+        Prefs.cloudDir(ctx, id).listFiles()?.filter { it.isFile }?.forEach { list += Uri.fromFile(it) }
+        return list.distinct()
     }
 
-    private fun next(context: Context): Uri? {
-        if (pool.isEmpty() || System.currentTimeMillis() - poolAt > 600_000L) {
-            pool = loadPool(context)
-            poolAt = System.currentTimeMillis()
-            bag.clear()
-        }
-
-        if (pool.isEmpty()) return null
-
-        if (bag.isEmpty()) {
-            bag.addAll(pool.shuffled())
-            if (bag.size > 1 && bag.first() == current) {
-                bag.addLast(bag.removeFirst())
-            }
-        }
-
-        return bag.removeFirstOrNull()
+    private fun poolSignature(pool: List<Uri>): String {
+        val stableList = pool.map { it.toString() }.sorted().joinToString("\n")
+        val digest = MessageDigest.getInstance("SHA-256").digest(stableList.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it.toInt() and 0xff) }
     }
 
-    private fun decode(context: Context, uri: Uri, maxSide: Int): Bitmap? {
-        return try {
-            val resolver = context.contentResolver
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    /**
+     * Restore the persisted no-repeat queue on process start. Re-querying the gallery does not
+     * reset the queue unless the actual selected photo set changes.
+     */
+    private fun prepareWheel(ctx: Context, id: Int, s: WheelState) {
+        val now = System.currentTimeMillis()
+        if (s.poolAt != 0L && now - s.poolAt <= 600_000L) return
 
-            resolver.openInputStream(uri)?.use { stream ->
-                BitmapFactory.decodeStream(stream, null, bounds)
-            }
-
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
-                null
+        val freshPool = loadPool(ctx, id)
+        val freshSignature = poolSignature(freshPool)
+        if (!s.restored) {
+            val saved = Prefs.wheelSnapshot(ctx, id)
+            s.current = saved.current?.let { Uri.parse(it) }
+            if (saved.signature == freshSignature) {
+                val allowed = freshPool.map { it.toString() }.toHashSet()
+                s.bag = ArrayDeque<Uri>().apply { addAll(saved.remaining.filter { it in allowed }.map { Uri.parse(it) }) }
             } else {
-                // Downsample against the longest edge. Portrait images used to bypass
-                // sampling when only one dimension exceeded maxSide.
-                val longestSide = max(bounds.outWidth, bounds.outHeight).toLong()
-                var sampleSize = 1
-                while (longestSide / (sampleSize.toLong() * 2L) >= maxSide.toLong()) {
-                    sampleSize *= 2
-                }
-
-                val bitmap = resolver.openInputStream(uri)?.use { stream ->
-                    BitmapFactory.decodeStream(
-                        stream,
-                        null,
-                        BitmapFactory.Options().apply {
-                            inSampleSize = sampleSize
-                            inPreferredConfig = Bitmap.Config.ARGB_8888
-                        }
-                    )
-                }
-
-                if (bitmap == null) {
-                    null
-                } else {
-                    val orientation = try {
-                        resolver.openInputStream(uri)?.use { stream ->
-                            ExifInterface(stream).getAttributeInt(
-                                ExifInterface.TAG_ORIENTATION,
-                                ExifInterface.ORIENTATION_NORMAL
-                            )
-                        } ?: ExifInterface.ORIENTATION_NORMAL
-                    } catch (_: Exception) {
-                        ExifInterface.ORIENTATION_NORMAL
-                    }
-
-                    val matrix = Matrix()
-                    when (orientation) {
-                        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
-                        ExifInterface.ORIENTATION_ROTATE_180 -> matrix.setRotate(180f)
-                        ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.setScale(1f, -1f)
-                        ExifInterface.ORIENTATION_TRANSPOSE -> {
-                            matrix.setRotate(90f)
-                            matrix.postScale(-1f, 1f)
-                        }
-                        ExifInterface.ORIENTATION_ROTATE_90 -> matrix.setRotate(90f)
-                        ExifInterface.ORIENTATION_TRANSVERSE -> {
-                            matrix.setRotate(270f)
-                            matrix.postScale(-1f, 1f)
-                        }
-                        ExifInterface.ORIENTATION_ROTATE_270 -> matrix.setRotate(270f)
-                    }
-
-                    if (matrix.isIdentity()) {
-                        bitmap
-                    } else {
-                        Bitmap.createBitmap(
-                            bitmap,
-                            0,
-                            0,
-                            bitmap.width,
-                            bitmap.height,
-                            matrix,
-                            true
-                        ).also { transformed ->
-                            if (transformed !== bitmap) bitmap.recycle()
-                        }
-                    }
-                }
+                s.bag.clear()
+                if (s.current?.let { it !in freshPool } == true) s.current = null
             }
-        } catch (_: SecurityException) {
-            null
-        } catch (_: OutOfMemoryError) {
-            null
-        } catch (_: Exception) {
-            null
+            s.restored = true
+        } else if (s.signature != freshSignature) {
+            // The source pool changed (album edited or photos added/removed): start a new cycle.
+            s.bag.clear()
+            if (s.current?.let { it !in freshPool } == true) s.current = null
+        }
+
+        s.pool = freshPool
+        s.signature = freshSignature
+        s.poolAt = now
+    }
+
+    private fun next(ctx: Context, id: Int, s: WheelState): Uri? {
+        prepareWheel(ctx, id, s)
+        if (s.pool.isEmpty()) return null
+
+        // A complete randomized pass is consumed before another shuffled pass is created.
+        if (s.bag.isEmpty()) {
+            s.bag.addAll(s.pool.shuffled())
+            // Avoid the boundary repeat when a new cycle starts.
+            if (s.bag.size > 1 && s.bag.first() == s.current) {
+                s.bag.add(s.bag.removeFirst())
+            }
+        }
+
+        val chosen = s.bag.removeFirstOrNull()
+        s.current = chosen
+        Prefs.saveWheel(ctx, id, s.signature, s.bag.map { it.toString() }, chosen?.toString())
+        return chosen
+    }
+
+    fun decode(ctx: Context, uri: Uri, maxSide: Int): Bitmap? = try {
+        val resolver = ctx.contentResolver
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        var sample = 1
+        while (max(bounds.outWidth, bounds.outHeight) / (sample * 2) >= maxSide) sample *= 2
+        val bitmap = resolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = sample })
+        }
+        val orientation = try {
+            resolver.openInputStream(uri)?.use { ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, 1) }
+        } catch (_: Exception) { 1 }
+        val degrees = when (orientation) { 6 -> 90f; 3 -> 180f; 8 -> 270f; else -> 0f }
+        if (bitmap != null && degrees != 0f) {
+            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, Matrix().apply { postRotate(degrees) }, true)
+        } else bitmap
+    } catch (_: Exception) { null }
+
+    @Synchronized fun renderAll(c: Context, advance: Boolean) {
+        val context = c.applicationContext
+        Prefs.migrateLegacy(context)
+        val manager = AppWidgetManager.getInstance(context)
+        val ids = manager.getAppWidgetIds(ComponentName(context, PhotoWidgetProvider::class.java))
+        ids.forEach { id ->
+            Prefs.ensure(context, id)
+            renderOne(context, manager, id, advance)
         }
     }
 
-    @Synchronized
-    fun render(context: Context, advance: Boolean) {
-        val appContext = context.applicationContext
-        val manager = AppWidgetManager.getInstance(appContext)
-        val widgetIds = manager.getAppWidgetIds(
-            ComponentName(appContext, PhotoWidgetProvider::class.java)
-        )
-        if (widgetIds.isEmpty()) return
+    @Synchronized fun renderWidget(c: Context, id: Int, advance: Boolean) {
+        if (id == AppWidgetManager.INVALID_APPWIDGET_ID) return
+        val context = c.applicationContext
+        Prefs.ensure(context, id)
+        val manager = AppWidgetManager.getInstance(context)
+        renderOne(context, manager, id, advance)
+    }
 
-        if (advance || current == null) current = next(appContext)
+    @Synchronized fun renderDue(c: Context) {
+        val context = c.applicationContext
+        val manager = AppWidgetManager.getInstance(context)
+        val ids = manager.getAppWidgetIds(ComponentName(context, PhotoWidgetProvider::class.java))
+        val now = System.currentTimeMillis()
+        for (id in ids) {
+            Prefs.ensure(context, id)
+            val intervalMs = Prefs.intervalSec(context, id).coerceAtLeast(3L) * 1000L
+            if (now - Prefs.lastRefresh(context, id) >= intervalMs) renderOne(context, manager, id, true)
+        }
+    }
 
-        var source: Bitmap? = null
+    @Synchronized fun nextDelayMillis(c: Context): Long {
+        val context = c.applicationContext
+        val manager = AppWidgetManager.getInstance(context)
+        val ids = manager.getAppWidgetIds(ComponentName(context, PhotoWidgetProvider::class.java))
+        if (ids.isEmpty()) return 30_000L
+        val now = System.currentTimeMillis()
+        val wait = ids.minOf { id ->
+            val remaining = Prefs.intervalSec(context, id).coerceAtLeast(3L) * 1000L - (now - Prefs.lastRefresh(context, id))
+            remaining.coerceAtLeast(3_000L)
+        }
+        return wait.coerceAtLeast(3_000L)
+    }
+
+    private fun renderOne(ctx: Context, manager: AppWidgetManager, id: Int, advance: Boolean) {
+        val s = state(id)
+        prepareWheel(ctx, id, s)
+        if (advance || s.current == null) s.current = next(ctx, id, s)
+        var bitmap: Bitmap? = null
         var attempts = 0
-        while (source == null && attempts < 5) {
-            val uri = current ?: break
-            source = decode(appContext, uri, 1000)
-            if (source == null) {
-                current = next(appContext)
-                attempts++
-            }
+        val maxAttempts = s.pool.size.coerceAtLeast(1)
+        while (bitmap == null && attempts < maxAttempts) {
+            val uri = s.current ?: break
+            bitmap = decode(ctx, uri, 1100)
+            attempts++
+            if (bitmap == null && attempts < maxAttempts) s.current = next(ctx, id, s)
         }
-        if (source == null) current = null
 
-        val frame = Prefs.frame(appContext)
-        val density = appContext.resources.displayMetrics.density
-        val clickIntent = PendingIntent.getBroadcast(
-            appContext,
-            0,
-            Intent(appContext, PhotoWidgetProvider::class.java)
-                .setAction(PhotoWidgetProvider.NEXT),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
-        )
+        val options = manager.getAppWidgetOptions(id)
+        val density = ctx.resources.displayMetrics.density
+        val tapIntent = Intent(ctx, PhotoWidgetProvider::class.java)
+            .setAction(PhotoWidgetProvider.NEXT)
+            .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+        val pending = PendingIntent.getBroadcast(ctx, id, tapIntent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
 
-        for (widgetId in widgetIds) {
-            val options = manager.getAppWidgetOptions(widgetId)
-            val widthPx = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 110) * density
-            val heightPx = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 110) * density
-            val scale = min(1f, 900f / max(widthPx, heightPx))
-            val views = RemoteViews(appContext.packageName, R.layout.widget)
+        // Android 12+ can supply the launcher's real widget size alternatives. Build a
+        // correctly proportioned bitmap for each one so resize/orientation changes do not
+        // leave a small square image stretched inside a wide or tall widget.
+        val suppliedSizes = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            options.getParcelableArrayList<SizeF>(AppWidgetManager.OPTION_APPWIDGET_SIZES).orEmpty()
+        } else emptyList()
 
-            if (source != null) {
-                views.setImageViewBitmap(
-                    R.id.img,
-                    Frames.render(
-                        source,
-                        max(64, (widthPx * scale).toInt()),
-                        max(64, (heightPx * scale).toInt()),
-                        frame,
-                        density * scale
-                    )
+        if (suppliedSizes.isNotEmpty()) {
+            val responsiveViews = LinkedHashMap<SizeF, RemoteViews>()
+            suppliedSizes.distinctBy { Pair(it.width.roundToInt(), it.height.roundToInt()) }.forEach { size ->
+                responsiveViews[size] = buildWidgetViews(
+                    ctx, id, bitmap,
+                    size.width, size.height, density, pending
                 )
-            } else {
-                views.setImageViewResource(R.id.img, R.drawable.widget_empty)
             }
-
-            views.setOnClickPendingIntent(R.id.root, clickIntent)
-            manager.updateAppWidget(widgetId, views)
+            if (responsiveViews.isNotEmpty()) {
+                manager.updateAppWidget(id, RemoteViews(responsiveViews))
+            }
+        } else {
+            // Older launchers do not always provide OPTION_APPWIDGET_SIZES.
+            val widthDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 110).coerceAtLeast(1).toFloat()
+            val heightDp = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 110).coerceAtLeast(1).toFloat()
+            manager.updateAppWidget(id, buildWidgetViews(ctx, id, bitmap, widthDp, heightDp, density, pending))
         }
+        bitmap?.recycle()
+        Prefs.markRefreshed(ctx, id)
+    }
 
-        // Frames.render copies the source into each widget-sized output bitmap.
-        // The decoded source is no longer needed after all widgets are updated.
-        source?.recycle()
+    private fun buildWidgetViews(
+        context: Context,
+        widgetId: Int,
+        source: Bitmap?,
+        widthDp: Float,
+        heightDp: Float,
+        density: Float,
+        pendingIntent: PendingIntent
+    ): RemoteViews {
+        val widthPx = (widthDp.coerceAtLeast(1f) * density).roundToInt().coerceAtLeast(1)
+        val heightPx = (heightDp.coerceAtLeast(1f) * density).roundToInt().coerceAtLeast(1)
+        val scale = min(1f, 720f / max(widthPx, heightPx).toFloat())
+        val outputWidth = max(1, (widthPx * scale).roundToInt())
+        val outputHeight = max(1, (heightPx * scale).roundToInt())
+        val views = RemoteViews(context.packageName, R.layout.widget)
+        if (source != null) {
+            val rendered = Frames.render(source, outputWidth, outputHeight, Prefs.frame(context, widgetId), density * scale)
+            views.setImageViewBitmap(R.id.img, rendered)
+        } else {
+            views.setImageViewResource(R.id.img, R.drawable.widget_placeholder)
+        }
+        views.setContentDescription(R.id.img, context.getString(R.string.widget_content_description))
+        views.setOnClickPendingIntent(R.id.root, pendingIntent)
+        return views
     }
 }

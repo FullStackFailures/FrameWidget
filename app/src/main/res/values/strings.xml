@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Frames Widget</string>
-    <string name="widget_description">A photo frame widget that rotates through your selected albums.</string>
-    <string name="notification_channel_name">Photo frame updates</string>
-    <string name="notification_title">Frames Widget is active</string>
-    <string name="notification_text">Your home-screen photo frame is updating.</string>
+    <string name="app_name">Frame Widget</string>
+    <string name="widget_description">Your photos, shuffled in a beautiful frame</string>
+    <string name="widget_content_description">Photo frame. Tap for the next photo.</string>
+    <string name="notif_channel">Photo updates</string>
+    <string name="notif_title">Frame Widget</string>
+    <string name="notif_text">Keeping your photo widgets fresh</string>
 </resources>

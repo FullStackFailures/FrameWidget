@@ -1,75 +1,49 @@
 package app.framewidget
 
-import android.app.Notification
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.Service
+import android.app.*
+import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.os.Build
-import android.os.Handler
-import android.os.HandlerThread
-import android.os.IBinder
-import android.util.Log
+import android.os.*
 
 class ShuffleService : Service() {
-    private var handlerThread: HandlerThread? = null
-    private var handler: Handler? = null
-
+    private lateinit var thread: HandlerThread
+    private lateinit var handler: Handler
     private val tick = object : Runnable {
         override fun run() {
-            try {
-                Engine.render(this@ShuffleService, true)
-            } catch (error: Exception) {
-                Log.e("FramesWidget", "Widget photo update failed.", error)
-            } finally {
-                val intervalMillis = Prefs.intervalSec(this@ShuffleService)
-                    .coerceIn(3L, 7L * 24L * 60L * 60L) * 1000L
-                handler?.postDelayed(this, intervalMillis)
-            }
+            Engine.renderDue(this@ShuffleService)
+            handler.postDelayed(this, Engine.nextDelayMillis(this@ShuffleService))
         }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val notificationManager = getSystemService(NotificationManager::class.java)
-        notificationManager.createNotificationChannel(
-            NotificationChannel(
-                "shuffle",
-                getString(R.string.notification_channel_name),
-                NotificationManager.IMPORTANCE_LOW
-            )
-        )
-
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.createNotificationChannel(NotificationChannel("shuffle", getString(R.string.notif_channel), NotificationManager.IMPORTANCE_MIN))
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val notification = Notification.Builder(this, "shuffle")
-            .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(getString(R.string.notification_title))
-            .setContentText(getString(R.string.notification_text))
+            .setSmallIcon(R.drawable.ic_stat_frame)
+            .setContentTitle(getString(R.string.notif_title))
+            .setContentText(getString(R.string.notif_text))
+            .setContentIntent(open)
+            .setShowWhen(false)
             .setOngoing(true)
             .build()
-
-        if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(1, notification)
+        if (Build.VERSION.SDK_INT >= 34) startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        else startForeground(1, notification)
+        if (!::thread.isInitialized) {
+            thread = HandlerThread("frame-widget-shuffle").also { it.start() }
+            handler = Handler(thread.looper)
         }
-
-        if (handlerThread == null) {
-            handlerThread = HandlerThread("frames-widget-updates").also { it.start() }
-            handler = Handler(requireNotNull(handlerThread).looper)
-        }
-
-        handler?.removeCallbacks(tick)
-        handler?.post(tick)
+        handler.removeCallbacks(tick)
+        handler.post(tick)
         return START_STICKY
     }
 
     override fun onDestroy() {
-        handler?.removeCallbacksAndMessages(null)
-        handlerThread?.quitSafely()
-        handler = null
-        handlerThread = null
+        if (::handler.isInitialized) handler.removeCallbacks(tick)
+        if (::thread.isInitialized) thread.quitSafely()
         super.onDestroy()
     }
 }

@@ -1,382 +1,157 @@
 package app.framewidget
 
-import android.Manifest
 import android.app.Activity
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
 import android.content.Intent
-import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
-import android.provider.MediaStore
+import android.os.PowerManager
 import android.provider.Settings
-import android.text.InputType
-import android.view.WindowInsets
-import android.widget.ArrayAdapter
-import android.widget.Button
-import android.widget.CheckBox
-import android.widget.EditText
+import android.view.Gravity
+import android.view.View
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.Spinner
 import android.widget.TextView
-import java.io.File
-import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
-    companion object {
-        const val GOOGLE_AUTH_REQUEST = 77
-        private const val PERMISSIONS_REQUEST = 1
-        private const val MAX_INTERVAL_SECONDS = WidgetConfig.MAX_INTERVAL_SECONDS
-    }
-
-    private lateinit var albumsBox: LinearLayout
-    private lateinit var statusView: TextView
-    private val chosenBuckets = HashSet<String>()
-    private lateinit var googlePhotos: GPhotos
-
-    fun status(message: String) {
-        runOnUiThread {
-            if (::statusView.isInitialized && !isFinishing && !isDestroyed) {
-                statusView.text = message
-            }
-        }
-    }
-
-    private fun dp(value: Int): Int =
-        (value * resources.displayMetrics.density).roundToInt()
-
-    private fun sectionLabel(value: String, sizeSp: Float = 15f) =
-        TextView(this).apply {
-            text = value
-            textSize = sizeSp
-            setPadding(0, dp(24), 0, dp(8))
-        }
+    private lateinit var content: LinearLayout
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Prefs.migrateLegacy(this)
+        window.statusBarColor = UiKit.BG
+        window.navigationBarColor = UiKit.BG
+        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
 
-        googlePhotos = GPhotos(this)
-        chosenBuckets.addAll(Prefs.buckets(this))
-
-        val content = LinearLayout(this).apply {
+        val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(28), dp(24), dp(28), dp(24))
+            setPadding(UiKit.dp(this@MainActivity, 20), UiKit.dp(this@MainActivity, 24), UiKit.dp(this@MainActivity, 20), UiKit.dp(this@MainActivity, 28))
         }
-        val scroll = ScrollView(this).apply {
-            isFillViewport = true
-            clipToPadding = false
-            addView(content)
-        }
-        setContentView(scroll)
+        setContentView(ScrollView(this).apply { setBackgroundColor(UiKit.BG); isFillViewport = true; addView(body) })
 
-        // Targeting Android 15+ makes edge-to-edge the default. Apply system-bar
-        // insets to the scroll content so no controls are hidden behind system UI.
-        scroll.setOnApplyWindowInsetsListener { _, insets ->
-            var topInset = 0
-            var bottomInset = 0
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val systemBars = insets.getInsets(
-                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout()
-                )
-                topInset = systemBars.top
-                bottomInset = systemBars.bottom
-            } else {
-                @Suppress("DEPRECATION")
-                val legacyTop = insets.systemWindowInsetTop
-                @Suppress("DEPRECATION")
-                val legacyBottom = insets.systemWindowInsetBottom
-                topInset = legacyTop
-                bottomInset = legacyBottom
-            }
-            content.setPadding(dp(28), dp(24) + topInset, dp(28), dp(24) + bottomInset)
-            insets
-        }
-        scroll.requestApplyInsets()
+        val header = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        header.addView(ImageView(this).apply { setImageResource(R.mipmap.ic_launcher) }, LinearLayout.LayoutParams(UiKit.dp(this, 52), UiKit.dp(this, 52)))
+        header.addView(UiKit.text(this, "Frame Widget", 22f, UiKit.INK, true),
+            LinearLayout.LayoutParams(-2, -2).apply { leftMargin = UiKit.dp(this@MainActivity, 12) })
+        body.addView(header)
+        body.addView(UiKit.space(this, 22))
 
-        content.addView(sectionLabel(getString(R.string.app_name), 26f))
-        content.addView(
-            sectionLabel(
-                "1) Device albums",
-            )
-        )
-        content.addView(
-            sectionLabel(
-                "Choose photo folders indexed by Android, including Samsung Gallery albums.",
-                13f
-            )
-        )
-
-        albumsBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        content.addView(albumsBox)
-
-        content.addView(
-            sectionLabel("2) Google Photos", 18f)
-        )
-        content.addView(
-            sectionLabel(
-                "Import selected cloud photos with Google's secure Picker. Device albums work without Google Photos setup.",
-                13f
-            )
-        )
-        content.addView(Button(this).apply {
-            text = "Pick from Google Photos"
-            setOnClickListener { googlePhotos.start() }
-        })
-        content.addView(Button(this).apply {
-            text = "Remove imported Google Photos pictures"
-            setOnClickListener {
-                val imported = File(filesDir, "gp")
-                if (imported.exists() && !imported.deleteRecursively()) {
-                    status("Could not remove the imported photo folder. Try again.")
-                    return@setOnClickListener
-                }
-                Engine.reset()
-                Thread(
-                    { Engine.render(this@MainActivity, true) },
-                    "frames-widget-refresh"
-                ).start()
-                status("Imported Google Photos pictures removed.")
-            }
-        })
-
-        statusView = TextView(this)
-        content.addView(statusView)
-
-        content.addView(sectionLabel("3) Shuffle interval", 18f))
-        val savedSeconds = Prefs.intervalSec(this)
-        val (displayedAmount, unitIndex) = when {
-            savedSeconds % 3600L == 0L -> Pair(savedSeconds / 3600L, 2)
-            savedSeconds % 60L == 0L -> Pair(savedSeconds / 60L, 1)
-            else -> Pair(savedSeconds, 0)
-        }
-        val amountInput = EditText(this).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setText(displayedAmount.toString())
-            minEms = 4
-            contentDescription = "Shuffle interval amount"
-        }
-        val unitInput = Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                listOf("seconds", "minutes", "hours")
-            )
-            setSelection(unitIndex)
-            contentDescription = "Shuffle interval unit"
-        }
-        content.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            addView(amountInput)
-            addView(unitInput)
-        })
-
-        content.addView(sectionLabel("4) Photo frame", 18f))
-        val frameInput = Spinner(this).apply {
-            adapter = ArrayAdapter(
-                this@MainActivity,
-                android.R.layout.simple_spinner_dropdown_item,
-                Frames.names
-            )
-            setSelection(Frames.names.indexOf(Prefs.frame(this@MainActivity)).coerceAtLeast(0))
-            contentDescription = "Photo frame style"
-        }
-        content.addView(frameInput)
-
-        content.addView(Button(this).apply {
-            text = "APPLY / START"
-            setOnClickListener {
-                val requestedAmount = amountInput.text.toString().toLongOrNull() ?: 1L
-                val multiplier = longArrayOf(1L, 60L, 3600L)[unitInput.selectedItemPosition]
-                val maximumForUnit = MAX_INTERVAL_SECONDS / multiplier
-                val seconds = (requestedAmount.coerceIn(1L, maximumForUnit) * multiplier)
-                    .coerceIn(3L, MAX_INTERVAL_SECONDS)
-                val frame = Frames.names.getOrNull(frameInput.selectedItemPosition) ?: "Rounded"
-
-                Prefs.save(this@MainActivity, chosenBuckets, seconds, frame)
-                Engine.reset()
-                stopService(Intent(this@MainActivity, ShuffleService::class.java))
-
-                try {
-                    startForegroundService(Intent(this@MainActivity, ShuffleService::class.java))
-                    Thread(
-                        { Engine.render(this@MainActivity, true) },
-                        "frames-widget-initial-render"
-                    ).start()
-                    status("Applied. Photos rotate every $seconds seconds. Tap the widget to skip.")
-                } catch (error: Exception) {
-                    status(
-                        "Could not start photo updates: ${error.message ?: "Check notification and battery settings."}"
-                    )
-                }
-            }
-        })
-
-        content.addView(
-            sectionLabel(
-                "Add Frames Widget to your home screen, select at least one album, and press APPLY. " +
-                    "For more reliable background updates, allow unrestricted battery usage if your device offers that option.",
-                13f
-            )
-        )
-
-        requestMissingPermissions()
+        content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(content)
     }
 
-    private fun hasPhotoPermission(): Boolean {
-        return when {
-            Build.VERSION.SDK_INT >= 34 ->
-                checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) ==
-                    PackageManager.PERMISSION_GRANTED ||
-                    checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) ==
-                    PackageManager.PERMISSION_GRANTED
-            Build.VERSION.SDK_INT >= 33 ->
-                checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) ==
-                    PackageManager.PERMISSION_GRANTED
-            else ->
-                checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) ==
-                    PackageManager.PERMISSION_GRANTED
-        }
+    override fun onResume() {
+        super.onResume()
+        refresh()
     }
 
-    private fun requestMissingPermissions() {
-        val required = buildList {
-            when {
-                Build.VERSION.SDK_INT >= 34 -> {
-                    if (checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) !=
-                        PackageManager.PERMISSION_GRANTED
-                    ) add(Manifest.permission.READ_MEDIA_IMAGES)
-                    if (checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) !=
-                        PackageManager.PERMISSION_GRANTED
-                    ) add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
-                }
-                Build.VERSION.SDK_INT >= 33 -> {
-                    if (checkSelfPermission(Manifest.permission.READ_MEDIA_IMAGES) !=
-                        PackageManager.PERMISSION_GRANTED
-                    ) add(Manifest.permission.READ_MEDIA_IMAGES)
-                }
-                else -> {
-                    if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) !=
-                        PackageManager.PERMISSION_GRANTED
-                    ) add(Manifest.permission.READ_EXTERNAL_STORAGE)
-                }
-            }
-
-            if (Build.VERSION.SDK_INT >= 33 &&
-                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-                PackageManager.PERMISSION_GRANTED
-            ) {
-                add(Manifest.permission.POST_NOTIFICATIONS)
-            }
-        }
-
-        if (required.isEmpty()) {
-            loadAlbums()
-        } else {
-            requestPermissions(required.distinct().toTypedArray(), PERMISSIONS_REQUEST)
-        }
+    private fun refresh() {
+        content.removeAllViews()
+        val ids = AppWidgetManager.getInstance(this)
+            .getAppWidgetIds(ComponentName(this, PhotoWidgetProvider::class.java)).sorted()
+        if (ids.isEmpty()) showEmptyState() else showWidgets(ids)
+        showFooter()
     }
 
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == PERMISSIONS_REQUEST) {
-            if (!hasPhotoPermission()) {
-                status(
-                    "Photo access is not enabled. Grant access to all photos or selected photos to use device albums."
-                )
-            }
-            loadAlbums()
+    private fun showEmptyState() {
+        val card = UiKit.card(this, 20)
+        card.addView(UiKit.text(this, "Add your first widget", 18f, UiKit.INK, true))
+        card.addView(UiKit.space(this, 14))
+        listOf(
+            "Long-press an empty spot on your home screen.",
+            "Tap Widgets, then find Frame Widget.",
+            "Drag it onto the screen and choose your photos."
+        ).forEachIndexed { index, step ->
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(UiKit.text(this, "${index + 1}", 14f, UiKit.BRAND_DARK, true).apply {
+                gravity = Gravity.CENTER
+                background = UiKit.shape(this@MainActivity, UiKit.TINT, 50)
+            }, LinearLayout.LayoutParams(UiKit.dp(this, 26), UiKit.dp(this, 26)))
+            row.addView(UiKit.text(this, step, 14f, UiKit.INK),
+                LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = UiKit.dp(this@MainActivity, 12); topMargin = UiKit.dp(this@MainActivity, 2) })
+            card.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = UiKit.dp(this@MainActivity, 12) })
         }
+        content.addView(card)
     }
 
-    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode == GOOGLE_AUTH_REQUEST) {
-            if (resultCode == RESULT_OK) {
-                googlePhotos.onAuthResult(data)
-            } else {
-                status("Google Photos authorization was cancelled.")
+    private fun showWidgets(ids: List<Int>) {
+        content.addView(UiKit.text(this, "Your widgets", 17f, UiKit.INK, true))
+        content.addView(UiKit.space(this, 10))
+        val density = resources.displayMetrics.density
+        val sample = Frames.previewSource()
+        ids.forEach { id ->
+            Prefs.ensure(this, id)
+            val row = UiKit.card(this, 12)
+            row.orientation = LinearLayout.HORIZONTAL
+            row.gravity = Gravity.CENTER_VERTICAL
+
+            val thumb = Frames.render(sample, UiKit.dp(this, 64), UiKit.dp(this, 64), Prefs.frame(this, id), density)
+            row.addView(ImageView(this).apply { setImageBitmap(thumb) }, LinearLayout.LayoutParams(UiKit.dp(this, 64), UiKit.dp(this, 64)))
+
+            val details = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            details.addView(UiKit.text(this, Prefs.widgetName(this, id), 16f, UiKit.INK, true))
+            details.addView(UiKit.text(this, summary(id), 12f, UiKit.MUTED))
+            row.addView(details, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = UiKit.dp(this@MainActivity, 14) })
+            row.addView(UiKit.text(this, "›", 26f, UiKit.MUTED))
+
+            row.setOnClickListener {
+                startActivity(Intent(this, WidgetConfigActivity::class.java)
+                    .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+                    .putExtra(WidgetConfigActivity.EXTRA_EDIT_MODE, true))
             }
+            content.addView(row, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = UiKit.dp(this@MainActivity, 10) })
         }
+        sample.recycle()
+
+        content.addView(UiKit.text(this, "To add another, long-press your home screen and choose Widgets.", 12f, UiKit.MUTED)
+            .apply { setPadding(UiKit.dp(this@MainActivity, 4), UiKit.dp(this@MainActivity, 4), 0, 0) })
+        if (!batteryTipDismissed()) showBatteryTip()
     }
 
-    private fun openAppSettings() {
-        startActivity(
-            Intent(
-                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                Uri.fromParts("package", packageName, null)
-            )
-        )
+    private fun summary(id: Int): String {
+        val parts = ArrayList<String>()
+        val albums = Prefs.buckets(this, id).size
+        val added = Prefs.cloudCount(this, id)
+        if (albums > 0) parts += "$albums ${if (albums == 1) "album" else "albums"}"
+        if (added > 0) parts += "$added added ${if (added == 1) "photo" else "photos"}"
+        if (parts.isEmpty()) parts += "No photos yet"
+        parts += "every ${UiKit.formatInterval(Prefs.intervalSec(this, id))}"
+        return parts.joinToString(" · ")
     }
 
-    private fun loadAlbums() {
-        if (!hasPhotoPermission()) {
-            albumsBox.removeAllViews()
-            albumsBox.addView(TextView(this).apply {
-                text = "Photo access is not enabled. Grant access to all photos or selected photos to show device albums."
-            })
-            albumsBox.addView(Button(this).apply {
-                text = "Open app permissions"
-                setOnClickListener { openAppSettings() }
-            })
-            return
-        }
+    private fun batteryTipDismissed(): Boolean {
+        if (Prefs.tipDismissed(this)) return true
+        val power = getSystemService(POWER_SERVICE) as PowerManager
+        return power.isIgnoringBatteryOptimizations(packageName)
+    }
 
-        Thread({
-            val albums = LinkedHashMap<String, Pair<String, Int>>()
-            try {
-                contentResolver.query(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                    arrayOf(
-                        MediaStore.Images.Media.BUCKET_ID,
-                        MediaStore.Images.Media.BUCKET_DISPLAY_NAME
-                    ),
-                    null,
-                    null,
-                    "${MediaStore.Images.Media.DATE_ADDED} DESC"
-                )?.use { cursor ->
-                    val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_ID)
-                    val nameColumn = cursor.getColumnIndexOrThrow(
-                        MediaStore.Images.Media.BUCKET_DISPLAY_NAME
-                    )
-                    while (cursor.moveToNext()) {
-                        val bucketId = cursor.getString(idColumn) ?: continue
-                        val bucketName = cursor.getString(nameColumn) ?: "Unknown album"
-                        val previous = albums[bucketId]
-                        albums[bucketId] = Pair(bucketName, (previous?.second ?: 0) + 1)
-                    }
-                }
-            } catch (error: SecurityException) {
-                status("Photo access changed. Re-open app permissions and try again.")
-            } catch (error: Exception) {
-                status("Could not read device albums: ${error.message ?: "Unknown error"}")
-            }
+    private fun showBatteryTip() {
+        content.addView(UiKit.space(this, 18))
+        val card = UiKit.card(this, 16)
+        card.addView(UiKit.text(this, "Keep your widgets shuffling", 15f, UiKit.INK, true))
+        card.addView(UiKit.space(this, 4))
+        card.addView(UiKit.text(this, "Set this app's battery usage to Unrestricted so Android doesn't pause updates.", 13f, UiKit.MUTED))
+        card.addView(UiKit.space(this, 12))
+        val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        buttons.addView(UiKit.button(this, "Open settings", true) {
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        buttons.addView(UiKit.button(this, "Not now", false) {
+            Prefs.dismissTip(this)
+            refresh()
+        }, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = UiKit.dp(this@MainActivity, 10) })
+        card.addView(buttons)
+        content.addView(card)
+    }
 
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                albumsBox.removeAllViews()
-
-                if (albums.isEmpty()) {
-                    albumsBox.addView(TextView(this).apply {
-                        text = "No accessible images or albums were found. Check photo permissions and try again."
-                    })
-                }
-
-                albums.entries.sortedByDescending { it.value.second }.forEach { (bucketId, album) ->
-                    albumsBox.addView(CheckBox(this).apply {
-                        text = "${album.first} (${album.second})"
-                        isChecked = bucketId in chosenBuckets
-                        setOnCheckedChangeListener { _, checked ->
-                            if (checked) chosenBuckets += bucketId else chosenBuckets -= bucketId
-                        }
-                    })
-                }
-            }
-        }, "frames-widget-album-scan").start()
+    private fun showFooter() {
+        val version = try { packageManager.getPackageInfo(packageName, 0).versionName } catch (_: Exception) { "" }
+        content.addView(UiKit.text(this, "Frame Widget $version", 11f, UiKit.MUTED).apply {
+            gravity = Gravity.CENTER
+            setPadding(0, UiKit.dp(this@MainActivity, 28), 0, 0)
+        }, LinearLayout.LayoutParams(-1, -2))
     }
 }
